@@ -1628,6 +1628,11 @@ function pushCloudDB() {
             }
             return false;
         }
+        if (data.error === 'shrink_guard') {
+            setCloudStatus('error', '保存被安全保护拦下');
+            if (typeof showToast === 'function') showToast('🛑 ' + (data.message || '本次提交记录数骤减，云端已拒绝写入'), 'error');
+            return false;
+        }
         if (data.error) throw new Error(data.message || 'cloud save failed');
         cloud.version = data.version;
         cloud.remoteUpdatedAt = data.updatedAt;
@@ -1759,6 +1764,71 @@ function applyRemoteDB(remote) {
     if (typeof navigateTo === 'function') { try { navigateTo(page); } catch (e) {} }
 }
 
+// —— 本地安全网：按天自动备份本机库（保留最近 10 份），云端覆盖前必留一份 ——
+const AUTO_BAK_PREFIX = 'fz_auto_backup_';
+const AUTO_BAK_KEEP = 10;
+
+function autoBackupLocal(why) {
+    if (!DB) return false;
+    try {
+        const d = new Date();
+        const tag = '' + d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0');
+        const key = AUTO_BAK_PREFIX + tag + '_' + (why || 'auto');
+        localStorage.setItem(key, JSON.stringify({ at: Date.now(), why: why || 'auto', db: DB }));
+        const keys = [];
+        for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k && k.indexOf(AUTO_BAK_PREFIX) === 0) keys.push(k);
+        }
+        keys.sort();
+        while (keys.length > AUTO_BAK_KEEP) {
+            const drop = keys.shift();
+            try { localStorage.removeItem(drop); } catch (e) {}
+        }
+        return true;
+    } catch (e) {
+        console.warn('autoBackupLocal error', e);
+        return false;
+    }
+}
+
+// 统计"本机有、云端没有"的记录条数（按 id 比对）
+function countLocalOnly(localDB, remoteDB) {
+    const res = { assembly: 0, injection: 0, silicone: 0, total: 0 };
+    const shops = ['assembly', 'injection', 'silicone'];
+    for (let s = 0; s < shops.length; s++) {
+        const k = shops[s];
+        const loc = (localDB && localDB[k]) || [];
+        const rem = (remoteDB && remoteDB[k]) || [];
+        const seen = {};
+        for (let i = 0; i < rem.length; i++) { if (rem[i] && rem[i].id) seen[rem[i].id] = 1; }
+        let n = 0;
+        for (let i = 0; i < loc.length; i++) { if (loc[i] && loc[i].id && !seen[loc[i].id]) n++; }
+        res[k] = n;
+        res.total += n;
+    }
+    return res;
+}
+
+// 把本机独有的记录合并进云端数据（恢复模式 ?merge=1 使用）
+function mergeLocalIntoRemote(remoteDB, localDB) {
+    const added = { assembly: 0, injection: 0, silicone: 0, total: 0 };
+    const shops = ['assembly', 'injection', 'silicone'];
+    for (let s = 0; s < shops.length; s++) {
+        const k = shops[s];
+        if (!Array.isArray(remoteDB[k])) remoteDB[k] = [];
+        const rem = remoteDB[k];
+        const loc = (localDB && localDB[k]) || [];
+        const seen = {};
+        for (let i = 0; i < rem.length; i++) { if (rem[i] && rem[i].id) seen[rem[i].id] = 1; }
+        for (let i = 0; i < loc.length; i++) {
+            const r = loc[i];
+            if (r && r.id && !seen[r.id]) { rem.push(r); seen[r.id] = 1; added[k]++; added.total++; }
+        }
+    }
+    return added;
+}
+
 // —— 首次云同步：启动时合并一次 ——
 function initCloudSync(onDone) {
     if (!isCloudConfigured()) {
@@ -1770,11 +1840,22 @@ function initCloudSync(onDone) {
     const meta = getCloudMeta();
     cloud.localModifiedAt = Number(DB._localModifiedAt) || Number(meta.localModifiedAt) || 0;
     cloud.cloudSyncedAt = Number(meta.cloudSyncedAt) || 0;
+    const wantMerge = /[?&]merge=1(?:&|$)/.test(location.search || '');
+    const localSnapshot = DB ? JSON.parse(JSON.stringify(DB)) : null;
     pullCloudDB().then(db => {
         if (db) {
-            // 总是以云端数据为准，直接应用
             cloud.ready = true;
             cloud.cloudSyncedAt = Date.now();
+
+            // 覆盖前先给本机数据留一份按天备份，绝不静默丢弃
+            const localOnly = countLocalOnly(localSnapshot, db);
+            if (localOnly.total > 0) autoBackupLocal(wantMerge ? 'before_merge' : 'before_cloud');
+
+            // 恢复模式：把本机独有记录并入云端数据再上传
+            let mergedInfo = null;
+            if (wantMerge && localSnapshot) {
+                mergedInfo = mergeLocalIntoRemote(db, localSnapshot);
+            }
 
             try {
                 applyRemoteDB(db); // 内部同步渲染，此时 bootstrapped 仍为 false，渲染产生的任何本地写都不会回推
@@ -1787,7 +1868,22 @@ function initCloudSync(onDone) {
             if (_cloudAutoTimer) { clearTimeout(_cloudAutoTimer); _cloudAutoTimer = null; }
 
             setCloudMeta({ cloudVersion: cloud.version, localModifiedAt: 0, cloudSyncedAt: cloud.cloudSyncedAt });
-            setCloudStatus('synced', '已同步服务器最新数据');
+            setCloudStatus('synced', '已载入云端最新数据');
+
+            // 恢复模式：合并结果推上云端
+            if (mergedInfo && mergedInfo.total > 0) {
+                setTimeout(() => {
+                    _cloudAutoDirty = true;
+                    flushCloudAutoSave();
+                    if (typeof showToast === 'function') {
+                        showToast('🔄 恢复模式：已把本机 ' + mergedInfo.total + ' 条云端缺失记录合并并上传（装配' + mergedInfo.assembly + '／注塑' + mergedInfo.injection + '／硅胶' + mergedInfo.silicone + '）', 'success');
+                    }
+                }, 500);
+            } else if (localOnly.total > 0 && typeof showToast === 'function') {
+                setTimeout(() => {
+                    showToast('⚠️ 本机原有 ' + localOnly.total + ' 条记录云端没有（装配' + localOnly.assembly + '／注塑' + localOnly.injection + '／硅胶' + localOnly.silicone + '），已自动备份在本机，未上传。如需上传请联系管理员用恢复模式。', 'warning');
+                }, 900);
+            }
         } else {
             // 服务器没有数据：首次建库，本地为权威，推送一次后引导完成
             cloud.ready = true;
